@@ -8,6 +8,7 @@ package com.stevesoltys.seedvault.e2e
 import android.content.pm.PackageInfo
 import android.os.ParcelFileDescriptor
 import androidx.test.uiautomator.Until
+import com.stevesoltys.seedvault.NO_DATA_END_SENTINEL
 import com.stevesoltys.seedvault.e2e.io.BackupDataInputIntercept
 import com.stevesoltys.seedvault.e2e.screen.impl.BackupScreen
 import com.stevesoltys.seedvault.transport.backup.FullBackup
@@ -22,6 +23,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.calyxos.seedvault.core.toHexString
 import org.koin.core.component.get
+import java.io.FilterInputStream
 import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
@@ -106,14 +108,27 @@ internal interface LargeBackupTestBase : LargeTestBase {
     }
 
     private fun spyOnKVBackupData(backupResult: SeedvaultLargeTestResult) {
-        var packageName: String? = null
         var data = mutableMapOf<String, ByteArray>()
 
         coEvery {
             spyKVBackup.performBackup(any(), any(), any())
         } answers {
-            packageName = firstArg<PackageInfo>().packageName
-            callOriginal()
+            val pkg = firstArg<PackageInfo>().packageName
+            val result = callOriginal()
+            if (pkg != NO_DATA_END_SENTINEL) {
+                val oldMap = HashMap<String, String>()
+                backupResult.kv[pkg]?.forEach { (key, value) ->
+                    if (!data.containsKey(key)) oldMap[key] = value
+                }
+                backupResult.kv[pkg] = data
+                    .mapValues { entry -> entry.value.sha256() }
+                    .toMutableMap()
+                    .apply {
+                        putAll(oldMap)
+                    }
+            }
+            data = mutableMapOf()
+            result
         }
 
         every {
@@ -125,36 +140,10 @@ internal interface LargeBackupTestBase : LargeTestBase {
                 data[key] = value
             }
         }
-
-        coEvery {
-            spyKVBackup.finishBackup()
-        } answers {
-            val oldMap = HashMap<String, String>()
-            // @pm@ and android can get backed up multiple times (if we need more than one request)
-            // so we need to keep the data it backed up before
-            if (backupResult.kv.containsKey(packageName)) {
-                backupResult.kv[packageName]?.forEach { (key, value) ->
-                    // if a key existing in new data, we use its value from new data, don't override
-                    if (!data.containsKey(key)) oldMap[key] = value
-                }
-            }
-            backupResult.kv[packageName!!] = data
-                .mapValues { entry -> entry.value.sha256() }
-                .toMutableMap()
-                .apply {
-                    putAll(oldMap)
-                }
-
-            packageName = null
-            data = mutableMapOf()
-            callOriginal()
-        }
     }
 
     private fun spyOnFullBackupData(backupResult: SeedvaultLargeTestResult) {
         var packageName: String? = null
-        val messageDigest = MessageDigest.getInstance("SHA-256")
-        var digestInputStream: DigestInputStream? = null
 
         coEvery {
             spyFullBackup.performFullBackup(any(), any(), any())
@@ -166,20 +155,17 @@ internal interface LargeBackupTestBase : LargeTestBase {
         every {
             spyInputFactory.getInputStream(any())
         } answers {
-            digestInputStream = DigestInputStream(callOriginal(), messageDigest)
-            digestInputStream!!
-        }
-
-        coEvery {
-            spyFullBackup.finishBackup()
-        } answers {
-            val result = callOriginal()
-            val digest = digestInputStream?.messageDigest ?: fail("No digestInputStream")
-            backupResult.full[packageName!!] = digest.digest().toHexString()
-
-            packageName = null
-            digest.reset()
-            result
+            val digest = MessageDigest.getInstance("SHA-256")
+            val tracking = DigestInputStream(callOriginal(), digest)
+            object : FilterInputStream(tracking) {
+                override fun close() {
+                    packageName?.let { pkg ->
+                        backupResult.full[pkg] = digest.digest().toHexString()
+                        packageName = null
+                    }
+                    super.close()
+                }
+            }
         }
     }
 
