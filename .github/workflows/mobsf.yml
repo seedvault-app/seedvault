@@ -33,7 +33,7 @@ jobs:
           python-version: 3.14
 
       - name: Run mobsfscan
-        uses: MobSF/mobsfscan@18cce72c077cbac1925439c3158363fd3bb361aa
+        uses: MobSF/mobsfscan@e48f780d04c4fdd38ec07c1de3d2210513f48ecd
         with:
           args: . --sarif --output results.sarif || true
 
