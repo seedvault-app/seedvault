@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import java.io.ByteArrayInputStream
 import java.io.FileInputStream
 import java.io.IOException
 import kotlin.random.Random
@@ -209,6 +210,22 @@ internal class FullBackupTest : BackupTest() {
     }
 
     @Test
+    fun `sendBackupData reads more than pipe capacity`() = runBlocking {
+        val numBytes = 1_048_576
+        val pipeCapacity = 65_536
+        val pipeInputStream = object : ByteArrayInputStream(ByteArray(numBytes)) {
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+                super.read(buffer, offset, minOf(length, pipeCapacity))
+        }
+        every { settingsManager.quota } returns Long.MAX_VALUE
+        every { inputFactory.getInputStream(data) } returns pipeInputStream
+        coEvery { backupReceiver.addBytes("FullBackup $packageName", any()) } just Runs
+
+        assertEquals(TRANSPORT_OK, backup.performFullBackup(packageInfo, data, 0))
+        assertEquals(TRANSPORT_OK, backup.sendBackupData(numBytes))
+    }
+
+    @Test
     fun `sendBackupData runs ok`() = runBlocking {
         every { settingsManager.quota } returns quota
         every { inputFactory.getInputStream(data) } returns inputStream
@@ -297,7 +314,11 @@ internal class FullBackupTest : BackupTest() {
 
     private fun expectSendData(numBytes: Int, readBytes: Int = numBytes) {
         every { inputStream.read(any(), any(), numBytes) } returns readBytes
-        coEvery { backupReceiver.addBytes("FullBackup $packageName", any()) } just Runs
+        coEvery {
+            backupReceiver.addBytes(
+                "FullBackup $packageName",
+                match { it.size == numBytes })
+        } just Runs
     }
 
     private fun expectClearState() {

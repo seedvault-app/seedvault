@@ -123,8 +123,16 @@ internal class FullBackup(
         return try {
             // read backup data and write it to encrypted output stream
             val payload = ByteArray(numBytes)
-            val read = state.inputStream.read(payload, 0, numBytes)
-            if (read != numBytes) throw EOFException("Read $read bytes instead of $numBytes.")
+            var bytesRead = 0
+            while (bytesRead < numBytes) {
+                val read = state.inputStream.read(payload, bytesRead, numBytes - bytesRead)
+                if (read < 0) {
+                    throw EOFException("Read $bytesRead bytes instead of $numBytes.")
+                } else if (read == 0) {
+                    throw IOException("InputStream made no progress reading backup data.")
+                }
+                bytesRead += read
+            }
             backupReceiver.addBytes(getOwner(state.packageName), payload)
             state.size += numBytes
             TRANSPORT_OK
