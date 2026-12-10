@@ -8,6 +8,7 @@ package com.stevesoltys.seedvault.repo
 import androidx.annotation.WorkerThread
 import com.stevesoltys.seedvault.crypto.Crypto
 import com.stevesoltys.seedvault.proto.Snapshot.Blob
+import kotlinx.coroutines.sync.Mutex
 import org.calyxos.seedvault.chunker.Chunk
 import org.calyxos.seedvault.chunker.Chunker
 import org.calyxos.seedvault.chunker.GearTableCreator
@@ -23,7 +24,8 @@ import java.io.InputStream
  *
  * Data can be received either via [addBytes] (requires matching call to [finalize])
  * or via [readFromStream].
- * This call is *not* thread-safe.
+ * This call is *not* thread-safe, still concurrent calls are rejected.
+ * Ownership is retained between [addBytes] and [finalize].
  */
 internal class BackupReceiver(
     private val blobCache: BlobCache,
@@ -48,6 +50,7 @@ internal class BackupReceiver(
     }
     private val chunks = mutableListOf<String>()
     private val blobMap = mutableMapOf<String, Blob>()
+    private val operationMutex = Mutex()
     private var owner: String? = null
 
     /**
@@ -57,8 +60,11 @@ internal class BackupReceiver(
      */
     @WorkerThread
     @Throws(IOException::class)
-    suspend fun addBytes(owner: String, bytes: ByteArray) {
-        checkOwner(owner)
+    suspend fun addBytes(owner: String, bytes: ByteArray) = withExclusiveAccess(owner) {
+        addBytesInternal(bytes)
+    }
+
+    private suspend fun addBytesInternal(bytes: ByteArray) {
         chunker.addBytes(bytes).forEach { chunk ->
             onNewChunk(chunk)
         }
@@ -71,25 +77,29 @@ internal class BackupReceiver(
      */
     @WorkerThread
     @Throws(IOException::class)
-    suspend fun readFromStream(owner: String, inputStream: InputStream): BackupData {
-        checkOwner(owner)
-        try {
-            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-            var bytes = inputStream.read(buffer)
-            while (bytes >= 0) {
-                if (bytes == buffer.size) {
-                    addBytes(owner, buffer)
-                } else {
-                    addBytes(owner, buffer.copyOfRange(0, bytes))
+    suspend fun readFromStream(owner: String, inputStream: InputStream): BackupData =
+        withExclusiveAccess(owner) {
+            try {
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                var bytes = inputStream.read(buffer)
+                while (bytes >= 0) {
+                    if (bytes == buffer.size) {
+                        addBytesInternal(buffer)
+                    } else {
+                        addBytesInternal(buffer.copyOfRange(0, bytes))
+                    }
+                    bytes = inputStream.read(buffer)
                 }
-                bytes = inputStream.read(buffer)
+            } catch (e: Exception) {
+                try {
+                    finalizeInternal()
+                } catch (cleanupError: Exception) {
+                    if (cleanupError !== e) e.addSuppressed(cleanupError)
+                }
+                throw e
             }
-            return finalize(owner)
-        } catch (e: Exception) {
-            finalize(owner)
-            throw e
+            finalizeInternal()
         }
-    }
 
     /**
      * Must be called after one or more calls to [addBytes] to finalize usage of this instance
@@ -97,8 +107,11 @@ internal class BackupReceiver(
      */
     @WorkerThread
     @Throws(IOException::class)
-    suspend fun finalize(owner: String): BackupData {
-        checkOwner(owner)
+    suspend fun finalize(owner: String): BackupData = withExclusiveAccess(owner) {
+        finalizeInternal()
+    }
+
+    private suspend fun finalizeInternal(): BackupData {
         try {
             chunker.finalize().forEach { chunk ->
                 onNewChunk(chunk)
@@ -124,8 +137,18 @@ internal class BackupReceiver(
         }
     }
 
-    private fun checkOwner(owner: String) {
-        if (this.owner == null) this.owner = owner
-        else check(this.owner == owner) { "Owned by ${this.owner}, but called from $owner" }
+    private inline fun <T> withExclusiveAccess(owner: String, block: () -> T): T {
+        check(operationMutex.tryLock()) {
+            "BackupReceiver is already in use: called from $owner"
+        }
+        try {
+            if (this.owner == null) this.owner = owner
+            else check(this.owner == owner) {
+                "Owned by ${this.owner}, but called from $owner"
+            }
+            return block()
+        } finally {
+            operationMutex.unlock()
+        }
     }
 }
