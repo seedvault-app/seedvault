@@ -14,10 +14,17 @@ import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.calyxos.seedvault.chunker.Chunk
 import org.calyxos.seedvault.chunker.Chunker
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import java.io.ByteArrayInputStream
@@ -56,6 +63,136 @@ internal class BackupReceiverTest : TransportTest() {
         backupReceiver.finalize("foo")
         // now "bar" can add bytes
         backupReceiver.addBytes("bar", ByteArray(0))
+    }
+
+    @Test
+    fun `concurrent calls are rejected while creating a blob`() = runBlocking {
+        val bytes = byteArrayOf(1)
+        val chunk = Chunk(0, bytes.size, bytes, "hash")
+        val uploadStarted = CompletableDeferred<Unit>()
+        val finishUpload = CompletableDeferred<Unit>()
+        every { chunker.addBytes(bytes) } returns sequenceOf(chunk)
+        every { chunker.finalize() } returns emptySequence()
+        every { blobCache["hash"] } returns null
+        coEvery { blobCreator.createNewBlob(chunk) } coAnswers {
+            uploadStarted.complete(Unit)
+            finishUpload.await()
+            blob1
+        }
+        coEvery { blobCache.saveNewBlob("hash", blob1) } just Runs
+
+        val first = async(Dispatchers.Default) {
+            backupReceiver.addBytes("foo", bytes)
+        }
+        uploadStarted.await()
+
+        for (owner in listOf("foo", "bar")) {
+            assertThrows<IllegalStateException> {
+                backupReceiver.addBytes(owner, bytes)
+            }
+            assertThrows<IllegalStateException> {
+                backupReceiver.readFromStream(owner, ByteArrayInputStream(bytes))
+            }
+            assertThrows<IllegalStateException> {
+                backupReceiver.finalize(owner)
+            }
+        }
+        finishUpload.complete(Unit)
+        first.await()
+
+        assertThrows<IllegalStateException> {
+            backupReceiver.finalize("bar")
+        }
+        val result = backupReceiver.finalize("foo")
+        assertEquals(listOf("hash"), result.chunkIds)
+        val barData = backupReceiver.finalize("bar")
+        assertEquals(emptyList<String>(), barData.chunkIds)
+        assertEquals(emptyMap<String, Snapshot.Blob>(), barData.blobMap)
+    }
+
+    @Test
+    fun `stream retains exclusive access through finalization`() = runBlocking {
+        val bytes = byteArrayOf(1)
+        val chunk = Chunk(0, bytes.size, bytes, "hash")
+        val uploadStarted = CompletableDeferred<Unit>()
+        val finishUpload = CompletableDeferred<Unit>()
+        every { chunker.addBytes(bytes) } returns emptySequence()
+        every { chunker.finalize() } returns sequenceOf(chunk)
+        every { blobCache["hash"] } returns null
+        coEvery { blobCreator.createNewBlob(chunk) } coAnswers {
+            uploadStarted.complete(Unit)
+            finishUpload.await()
+            blob1
+        }
+        coEvery { blobCache.saveNewBlob("hash", blob1) } just Runs
+
+        val first = async(start = CoroutineStart.UNDISPATCHED) {
+            backupReceiver.readFromStream("foo", ByteArrayInputStream(bytes))
+        }
+        uploadStarted.await()
+        // we can't finalize while still uploading the blob
+        assertThrows<IllegalStateException> {
+            backupReceiver.finalize("foo")
+        }
+        finishUpload.complete(Unit)
+        // now reading is done and should have finalized our blob with "hash"
+        assertEquals(listOf("hash"), first.await().chunkIds)
+    }
+
+    @Test
+    fun `cancelled operation releases exclusive access`() = runBlocking {
+        val bytes = byteArrayOf(1)
+        val chunk = Chunk(0, bytes.size, bytes, "hash")
+        val uploadStarted = CompletableDeferred<Unit>()
+        val finishUpload = CompletableDeferred<Unit>()
+        every { chunker.addBytes(bytes) } returns sequenceOf(chunk)
+        every { chunker.finalize() } returns emptySequence()
+        every { blobCache["hash"] } returns null
+        coEvery { blobCreator.createNewBlob(chunk) } coAnswers {
+            uploadStarted.complete(Unit)
+            finishUpload.await()
+            blob1
+        }
+
+        val operation = launch(start = CoroutineStart.UNDISPATCHED) {
+            backupReceiver.addBytes("foo", bytes)
+        }
+        // we are canceling the upload operation while it is ongoing
+        uploadStarted.await()
+        operation.cancelAndJoin()
+        // finalizing still works fine
+        val fooData = backupReceiver.finalize("foo")
+        val barData = backupReceiver.finalize("bar")
+        // foo got a chunk, but never uploaded the blob for it
+        assertEquals(listOf("hash"), fooData.chunkIds)
+        assertEquals(emptyMap<String, Snapshot.Blob>(), fooData.blobMap)
+        // bar got nothing
+        assertEquals(emptyList<String>(), barData.chunkIds)
+        assertEquals(emptyMap<String, Snapshot.Blob>(), barData.blobMap)
+    }
+
+    @Test
+    fun `reentrant access is rejected without blocking`() = runBlocking {
+        val bytes = byteArrayOf(1)
+        val chunk = Chunk(0, bytes.size, bytes, "hash")
+        every { chunker.addBytes(bytes) } returns sequenceOf(chunk)
+        every { chunker.finalize() } returns emptySequence()
+        every { blobCache["hash"] } returns null
+        coEvery { blobCreator.createNewBlob(chunk) } coAnswers {
+            // finalizing while still creating new blobs is illegal
+            assertThrows<IllegalStateException> {
+                backupReceiver.finalize("foo")
+            }
+            // but does continue
+            blob1
+        }
+        coEvery { blobCache.saveNewBlob("hash", blob1) } just Runs
+
+        backupReceiver.addBytes("foo", bytes)
+        // finalizing after creating new blobs is fine
+        val fooData = backupReceiver.finalize("foo")
+        assertEquals(listOf("hash"), fooData.chunkIds)
+        assertEquals(mapOf("hash" to blob1), fooData.blobMap)
     }
 
     @Test
@@ -135,6 +272,48 @@ internal class BackupReceiverTest : TransportTest() {
         // bytes can be added with different owner now
         every { chunker.addBytes(ByteArray(0)) } returns emptySequence()
         backupReceiver.addBytes("bar", ByteArray(0))
+    }
+
+    @Test
+    fun `stream finalization failure is not retried`() = runBlocking {
+        val bytes = byteArrayOf(1)
+        val chunk = Chunk(0, bytes.size, bytes, "hash")
+        val failure = IOException("upload failed")
+        every { chunker.addBytes(bytes) } returns emptySequence()
+        every { chunker.finalize() } returns sequenceOf(chunk)
+        every { blobCache["hash"] } returns null
+        coEvery { blobCreator.createNewBlob(chunk) } throws failure
+
+        val thrown = assertThrows<IOException> {
+            backupReceiver.readFromStream("foo", ByteArrayInputStream(bytes))
+        }
+        assertSame(failure, thrown)
+        verify(exactly = 1) { chunker.finalize() }
+
+        // finalizing for other owner after a failure is fine
+        every { chunker.finalize() } returns emptySequence()
+        val barData = backupReceiver.finalize("bar")
+        // but has no data, because we didn't add any
+        assertEquals(emptyList<String>(), barData.chunkIds)
+        assertEquals(emptyMap<String, Snapshot.Blob>(), barData.blobMap)
+    }
+
+    @Test
+    fun `stream cleanup preserves original failure`() = runBlocking {
+        val input = mockk<InputStream>()
+        val failure = IOException("read failed")
+        val cleanupFailure = IOException("cleanup failed")
+        every { input.read(any<ByteArray>()) } throws failure
+        every { chunker.finalize() } throws cleanupFailure
+
+        val thrown = assertThrows<IOException> {
+            backupReceiver.readFromStream("foo", input)
+        }
+        assertSame(failure, thrown)
+        assertSame(cleanupFailure, thrown.suppressed.single())
+        every { chunker.finalize() } returns emptySequence()
+        backupReceiver.finalize("bar")
+        Unit
     }
 
     @Test

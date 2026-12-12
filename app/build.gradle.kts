@@ -258,6 +258,10 @@ configurations.all {
 androidComponents {
     val sdkDirProvider = sdkComponents.sdkDirectory
 
+    tasks.withType<Test>().configureEach {
+        maxHeapSize = "2g" // some tests failed with OutOfMemoryError: Java heap space
+    }
+
     tasks.register<Exec>("provisionEmulator") {
         group = "emulator"
         inputs.dir(sdkDirProvider)
