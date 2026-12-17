@@ -268,4 +268,6 @@
     <string name="restore_set_bad_decrypt">Could not decrypt backups.\n\nThe current recovery code is most likely not the one that was used to make the backup.</string>
     <string name="restore_set_button_restart">Start from beginning</string>
     <string name="restore_set_button_try_again">Try again</string>
+    <string name="settings_backup_nothing_selected_title">Nothing to back up</string>
+    <string name="settings_backup_nothing_selected_text">You haven\'t selected anything to back up.\n\nTurn on \"Backup my apps\" or \"Backup my files\" first.</string>
 </resources>
