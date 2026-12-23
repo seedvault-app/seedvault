@@ -132,6 +132,17 @@ class BackendManager(
     }
 
     /**
+     * Checks if storage requires network access, but we are offline.
+     *
+     * Being on a metered network does not count as offline,
+     * but might still prevent backups, see [canDoBackupNow].
+     */
+    fun isOffline(): Boolean {
+        val storage = backendProperties ?: return false
+        return storage.isOffline(context)
+    }
+
+    /**
      * Checks if storage is on a flash drive.
      *
      * Should be run off the UI thread (ideally I/O) because of disk access.
