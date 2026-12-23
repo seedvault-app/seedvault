@@ -29,11 +29,27 @@ public abstract class BackendProperties<T> {
         return requiresNetwork && !hasUnmeteredInternet(context, allowMetered)
     }
 
+    /**
+     * Returns true if this is storage that requires network access,
+     * but there is no network with internet access that we could use,
+     * e.g. because of airplane mode or because a VPN or firewall is blocking us.
+     *
+     * Being on a metered network does not count as offline.
+     * Use [isUnavailableNetwork] to check for that as well.
+     */
+    public fun isOffline(context: Context): Boolean {
+        return requiresNetwork && !hasInternet(context)
+    }
+
     private fun hasUnmeteredInternet(context: Context, allowMetered: Boolean): Boolean {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
-        val isMetered = cm.isActiveNetworkMetered
+        return hasInternet(context) && (allowMetered || !cm.isActiveNetworkMetered)
+    }
+
+    private fun hasInternet(context: Context): Boolean {
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
         val capabilities = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
-        return capabilities.hasCapability(NET_CAPABILITY_INTERNET) && (allowMetered || !isMetered)
+        return capabilities.hasCapability(NET_CAPABILITY_INTERNET)
     }
 }
 

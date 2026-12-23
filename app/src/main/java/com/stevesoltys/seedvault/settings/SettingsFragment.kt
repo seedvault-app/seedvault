@@ -211,16 +211,23 @@ class SettingsFragment : PreferenceFragmentCompat() {
             } else {
                 viewModel.backupNow()
                 lifecycleScope.launch {
-                    val canDoBackupNow = withContext(Dispatchers.IO) {
-                        backendManager.canDoBackupNow()
+                    val (canDoBackupNow, isOffline) = withContext(Dispatchers.IO) {
+                        Pair(backendManager.canDoBackupNow(), backendManager.isOffline())
                     }
                     if (!canDoBackupNow) withContext(Dispatchers.Main) {
                         // if USB isn't plugged in, this action shouldn't be enabled,
-                        // so this leaves only that we are on a metered network
-                        showBackupInfoDialog(
-                            R.string.settings_backup_metered_title,
-                            R.string.settings_backup_metered_text,
-                        )
+                        // so this leaves only that we are offline or on a metered network
+                        if (isOffline) {
+                            showBackupInfoDialog(
+                                R.string.settings_backup_offline_title,
+                                R.string.settings_backup_offline_text,
+                            )
+                        } else {
+                            showBackupInfoDialog(
+                                R.string.settings_backup_metered_title,
+                                R.string.settings_backup_metered_text,
+                            )
+                        }
                     }
                 }
             }
