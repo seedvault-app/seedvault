@@ -110,7 +110,7 @@
     <string name="storage_fake_drive_title">USB flash disk</string>
     <string name="storage_fragment_restore_title">Kde jsou zálohy uloženy\?</string>
     <string name="storage_fragment_backup_title">Vybrat umístění zálohy</string>
-    <string name="settings_backup_now">Zálohovat hned</string>
+    <string name="settings_backup_now">Zálohovat nyní</string>
     <string name="settings_backup_exclude_apps">Vynechat aplikace</string>
     <string name="settings_backup_status_summary">Poslední záloha: %1$s</string>
     <string name="settings_backup_status_title">Stav zálohy</string>
